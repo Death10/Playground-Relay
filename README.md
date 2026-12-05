@@ -10,6 +10,12 @@
 4. **Kết nối Google AI Studio:**
    - Truy cập [Google AI Studio](https://aistudio.google.com/).
    - Nhập `API_KEYS` của bạn và nhấn **Connect**.
+   - Cấp quyền cho trình duyệt (Lỗi Network):
+   - Nếu gặp lỗi `Network`, hãy cấp quyền truy cập mạng nội bộ (Local Network Access) hoặc quyền truy cập thiết bị trên trình duyệt khi được yêu cầu.
+   - Tham khảo hình ảnh `network.jpg` bên dưới để biết cách cấp quyền.
+
+   ![Fix for Network Error - Enable device access permission in browser](network.jpg)
+
 5. **Cấu hình trên SillyTavern:**
    - **Custom Endpoint (Base URL):** `http://0.0.0.0:8787/v1` (hoặc `http://localhost:8787/v1`)
    - **Custom API Key:** `my-secret-key` *(hoặc key bạn đã đổi ở Bước 3)*
