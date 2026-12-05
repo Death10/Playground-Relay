@@ -10,8 +10,7 @@
 4. **Kết nối Google AI Studio:**
    - Truy cập [Google AI Studio](https://aistudio.google.com/).
    - Nhập `API_KEYS` của bạn và nhấn **Connect**.
-   - Cấp quyền cho trình duyệt (Lỗi Network):
-   - Nếu gặp lỗi `Network`, hãy cấp quyền truy cập mạng nội bộ (Local Network Access) hoặc quyền truy cập thiết bị trên trình duyệt khi được yêu cầu.
+   - Nếu gặp lỗi `Network`, hãy cấp quyền truy cập thiết bị trên trình duyệt khi được yêu cầu.
    - Tham khảo hình ảnh `network.jpg` bên dưới để biết cách cấp quyền.
 
    ![Fix for Network Error - Enable device access permission in browser](network.jpg)
