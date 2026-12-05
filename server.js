@@ -6,7 +6,17 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { WebSocketServer } = require("ws");
-const { openAIToWire, ArraySplitter, extractParts, extractUsage, stripPrefix } = require("./lib");
+const {
+  openAIToWire,
+  applyThinkingToGen,
+  parseModelName,
+  supportedThinkingLevels,
+  DEFAULT_THINKING_MAP,
+  ArraySplitter,
+  extractParts,
+  extractUsage,
+  stripPrefix,
+} = require("./lib");
 
 // THINK_TAGS=1 -> put thoughts inside <think>…</think> in normal content instead of reasoning_content
 const THINK_TAGS = process.env.THINK_TAGS === "1";
@@ -15,7 +25,10 @@ const DEBUG_DUMP = process.env.DEBUG_DUMP === "1";
 function dump(label, text) {
   if (!DEBUG_DUMP) return;
   try {
-    fs.appendFileSync(path.join(__dirname, "debug-responses.log"), `--- ${new Date().toISOString()} ${label}\n${String(text).slice(0, 20000)}\n`);
+    fs.appendFileSync(
+      path.join(__dirname, "debug-responses.log"),
+      `--- ${new Date().toISOString()} ${label}\n${String(text).slice(0, 20000)}\n`
+    );
   } catch (_) {}
 }
 
@@ -25,9 +38,46 @@ const HOST = process.env.HOST || "0.0.0.0";
 const ALLOWED_KEYS = (process.env.API_KEYS || "").split(",").map((s) => s.trim()).filter(Boolean);
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS || 300000);
 const WS_PATH = "/api/playground/ws";
-// Model list shown to clients (SillyTavern etc). Override with MODELS=a,b,c
-const MODELS = (process.env.MODELS || "gemini-4-neon,gemini-4-carbon,gemini-4-argon,gemini-4-hydrogen,gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-pro-preview,gemini-3.1-flash-lite,gemini-3.6-flash,,gemini-3-flash-preview,gemma-4-26b-a4b-it,gemma-4-31b-it")
-  .split(",").map((s) => s.trim()).filter(Boolean);
+// Base model list shown to clients (OpenCode, SillyTavern, etc). Override with MODELS=a,b,c.
+// MODELS_EXPAND_THINKING=0 disables the automatic thinking-level variants.
+const BASE_MODELS = (
+  process.env.MODELS ||
+  "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon," +
+    "gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite," +
+    "gemini-3.1-pro-preview,gemini-3-flash-preview," +
+    "gemma-4-26b-a4b-it,gemma-4-31b-it"
+)
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+// Expose each model with all thinking levels it supports, e.g. gemini-4-hydrogen-high.
+// The base model stays first, then -minimal/-low/-medium/-high/-xhigh variants.
+function expandThinkingModels(models) {
+  const expanded = [];
+  const seen = new Set();
+  const add = (id) => {
+    if (!seen.has(id)) {
+      seen.add(id);
+      expanded.push(id);
+    }
+  };
+
+  for (const id of models) {
+    add(id);
+    if (process.env.MODELS_EXPAND_THINKING === "0") continue;
+    const parsed = parseModelName(id);
+    if (parsed.thinkingLevel) continue; // already an explicit variant
+    const rawName = String(id).trim().replace(/^models\//, "");
+    const prefix = rawName.toLowerCase().startsWith("pg-") ? "pg-" : "";
+    for (const level of supportedThinkingLevels(parsed.model)) {
+      add(`${prefix}${parsed.model}-${level}`);
+    }
+  }
+  return expanded;
+}
+
+const MODELS = expandThinkingModels(BASE_MODELS);
 const PUBLIC_DIR = path.join(__dirname, "public");
 
 const CLOSE_EXECUTOR_REPLACED = 4001;
@@ -121,7 +171,7 @@ function mask(k) {
 }
 
 /** Send a request to the executor. Returns { id, cancel }. */
-function dispatch(key, model, stream, wire, handlers) {
+function dispatch(key, model, stream, wire, thinkingMeta, handlers) {
   const ex = executors.get(key);
   if (!ex || ex.ws.readyState !== 1) {
     handlers.onError(503, { code: "no_executor", message: "No browser executor connected for this API key" });
@@ -147,19 +197,72 @@ function dispatch(key, model, stream, wire, handlers) {
   });
   function cancel() {
     clearTimeout(timer);
-    if (pending.delete(id) && ex.ws.readyState === 1) ex.ws.send(JSON.stringify({ type: "cancel", requestId: id }));
+    if (pending.delete(id) && ex.ws.readyState === 1) {
+      ex.ws.send(JSON.stringify({ type: "cancel", requestId: id }));
+    }
   }
-  const thinking = wire && wire._thinking ? wire._thinking : null;
-  ex.ws.send(JSON.stringify({
-    type: "request",
-    requestId: id,
-    stream,
-    model,
-    thinkingLevel: thinking?.levelName ?? thinking?.levelCode ?? null,
-    thinkingBudget: thinking?.budget ?? null,
-    requestBody: JSON.stringify(wire),
-  }));
+  const thinking = thinkingMeta || (wire && wire._thinking) || null;
+  ex.ws.send(
+    JSON.stringify({
+      type: "request",
+      requestId: id,
+      stream,
+      model,
+      thinkingLevel: thinking?.levelName ?? thinking?.levelCode ?? null,
+      thinkingBudget: thinking?.budget ?? null,
+      requestBody: JSON.stringify(wire),
+    })
+  );
   return { id, cancel };
+}
+
+// Detect unsupported thinking level error from upstream and return a fallback thinking config
+function getFallbackThinking(errText, currentThinking, model) {
+  const text = String(errText || "");
+  if (!/Thinking level\s+\w+\s+is not supported for this model/i.test(text)) return null;
+
+  let envMap = {};
+  try {
+    envMap = JSON.parse(process.env.THINKING_MAP || "{}");
+  } catch (_) {}
+  const map = { ...DEFAULT_THINKING_MAP, ...envMap };
+
+  const cur = String(currentThinking?.levelName || "").toLowerCase();
+
+  // If the model advertises a known set of levels, step down through that set.
+  const supported = supportedThinkingLevels(model);
+  const idx = supported.indexOf(cur);
+  if (idx > 0) {
+    const nextName = supported[idx - 1];
+    return {
+      levelName: nextName,
+      levelCode: Number(map[nextName]),
+      budget: null,
+      includeThoughts: currentThinking?.includeThoughts,
+    };
+  }
+
+  const nextName =
+    cur === "minimal" ? "low" :
+    cur === "xhigh" ? "high" :
+    cur === "high" ? "medium" :
+    cur === "medium" ? "low" :
+    null;
+
+  if (!nextName || map[nextName] == null) return null;
+  return {
+    levelName: nextName,
+    levelCode: Number(map[nextName]),
+    budget: currentThinking?.budget ?? null,
+    includeThoughts: currentThinking?.includeThoughts,
+  };
+}
+
+function cloneWireWithThinking(wire, nextThinking) {
+  const nextWire = JSON.parse(JSON.stringify(wire));
+  nextWire[3] = applyThinkingToGen(nextWire[3], nextThinking);
+  nextWire._thinking = nextThinking;
+  return nextWire;
 }
 
 // ---------------------------------------------------------------- HTTP side
@@ -191,8 +294,6 @@ function authKey(req, url) {
   return (bearer && bearer[1].trim()) || h["x-goog-api-key"] || h["x-api-key"] || url.searchParams.get("key") || "";
 }
 
-const openAIError = (res, status, e) =>
-  json(res, status, { error: { message: e.message || "executor error", type: e.code || "executor_error", code: e.code, upstream: e.body ? tryParse(e.body) : undefined } });
 const tryParse = (s) => {
   try {
     return JSON.parse(s);
@@ -200,6 +301,16 @@ const tryParse = (s) => {
     return s;
   }
 };
+
+const openAIError = (res, status, e) =>
+  json(res, status, {
+    error: {
+      message: e.message || "executor error",
+      type: e.code || "executor_error",
+      code: e.code,
+      upstream: e.body ? tryParse(e.body) : undefined,
+    },
+  });
 
 async function handleChat(req, res, key) {
   let body;
@@ -209,11 +320,16 @@ async function handleChat(req, res, key) {
     return json(res, 400, { error: { message: "invalid JSON body" } });
   }
   const stream = body.stream === true;
-  const { model, wire } = openAIToWire(body);
+  const { model, requestedModel, wire, thinking } = openAIToWire(body);
+  // `model` is the upstream base model (thinking suffix stripped); echo the requested id.
+  const responseModel = requestedModel || model;
   const id = "chatcmpl-" + crypto.randomBytes(8).toString("hex");
   const created = Math.floor(Date.now() / 1000);
   const mk = (delta, finish, usage) => ({
-    id, object: "chat.completion.chunk", created, model,
+    id,
+    object: "chat.completion.chunk",
+    created,
+    model: responseModel,
     choices: [{ index: 0, delta, finish_reason: finish || null }],
     ...(usage ? { usage } : {}),
   });
@@ -225,8 +341,7 @@ async function handleChat(req, res, key) {
 
   if (stream) {
     let headerSent = false;
-    const splitter = new ArraySplitter();
-    const usage = { input: null, output: null };
+    let currentJob = null;
     const send = (obj) => res.write("data: " + JSON.stringify(obj) + "\n\n");
     const open = () => {
       if (headerSent) return;
@@ -239,80 +354,138 @@ async function handleChat(req, res, key) {
       });
       send(mk({ role: "assistant", content: "" }));
     };
-    let prefixStripped = false;
-    let inThink = false;
-    let head = "";
-    const handle = {
-      onChunk(text) {
-        dump("chunk", text);
-        if (!prefixStripped) {
-          head += text;
-          if (head.length < 6 && !head.includes("[")) return;
-          text = stripPrefix(head);
-          head = "";
-          prefixStripped = true;
-        }
-        for (const batch of splitter.feed(text)) {
-          const u = extractUsage(batch);
-          if (u.input != null) usage.input = u.input;
-          if (u.output != null) usage.output = u.output;
-          for (const part of extractParts(batch)) {
-            if (!part.text) continue;
-            open();
-            if (part.thought && !THINK_TAGS) {
-              send(mk({ reasoning_content: part.text }));
-              continue;
-            }
-            let out = part.text;
-            if (THINK_TAGS) {
-              if (part.thought && !inThink) out = "<think>" + out;
-              else if (!part.thought && inThink) out = "</think>\n" + out;
-              inThink = part.thought;
-            }
-            send(mk({ content: out }));
+
+    const runStream = (activeWire, activeThinking, retried) => {
+      const splitter = new ArraySplitter();
+      const usage = { input: null, output: null };
+      let prefixStripped = false;
+      let inThink = false;
+      let head = "";
+
+      currentJob = dispatch(key, model, true, activeWire, activeThinking, {
+        onChunk(text) {
+          dump("chunk", text);
+          if (!prefixStripped) {
+            head += text;
+            if (head.length < 6 && !head.includes("[")) return;
+            text = stripPrefix(head);
+            head = "";
+            prefixStripped = true;
           }
-        }
-      },
-      onEnd() {
-        open();
-        if (inThink) send(mk({ content: "</think>" }));
-        send(mk({}, "stop", usageOf(usage)));
-        res.write("data: [DONE]\n\n");
-        res.end();
-      },
-      onResponse() {},
-      onError(status, e) {
-        if (!headerSent) return openAIError(res, status, e);
-        send({ error: { message: e.message, code: e.code } });
-        res.end();
-      },
+          for (const batch of splitter.feed(text)) {
+            const u = extractUsage(batch);
+            if (u.input != null) usage.input = u.input;
+            if (u.output != null) usage.output = u.output;
+            for (const part of extractParts(batch)) {
+              if (!part.text) continue;
+              open();
+              if (part.thought && !THINK_TAGS) {
+                send(mk({ reasoning_content: part.text }));
+                continue;
+              }
+              let out = part.text;
+              if (THINK_TAGS) {
+                if (part.thought && !inThink) out = "<think>" + out;
+                else if (!part.thought && inThink) out = "</think>\n" + out;
+                inThink = part.thought;
+              }
+              send(mk({ content: out }));
+            }
+          }
+        },
+        onEnd() {
+          open();
+          if (inThink) send(mk({ content: "</think>" }));
+          send(mk({}, "stop", usageOf(usage)));
+          res.write("data: [DONE]\n\n");
+          res.end();
+        },
+        onResponse() {},
+        onError(status, e) {
+          if (!headerSent && !retried) {
+            const fb = getFallbackThinking(e?.body || e?.message, activeThinking, model);
+            if (fb) {
+              log("retrying stream with fallback thinking level", fb.levelName);
+              runStream(cloneWireWithThinking(activeWire, fb), fb, true);
+              return;
+            }
+          }
+          if (!headerSent) return openAIError(res, status, e);
+          send({ error: { message: e.message, code: e.code } });
+          res.end();
+        },
+      });
     };
-    const job = dispatch(key, model, true, wire, handle);
-    res.on("close", () => !res.writableEnded && job && job.cancel());
+
+    runStream(wire, thinking, false);
+    res.on("close", () => !res.writableEnded && currentJob && currentJob.cancel());
     return;
   }
 
-  const job = dispatch(key, model, false, wire, {
-    onChunk() {},
-    onEnd() {},
-    onResponse(status, bodyText) {
-      dump("response", bodyText);
-      const sp = new ArraySplitter();
-      const batches = sp.feed(stripPrefix(bodyText));
-      const parts = batches.flatMap((b) => extractParts(b));
-      const answer = parts.filter((p) => !p.thought).map((p) => p.text).join("");
-      const thoughts = parts.filter((p) => p.thought).map((p) => p.text).join("");
-      const text = THINK_TAGS && thoughts ? `<think>${thoughts}</think>\n${answer}` : answer;
-      const usage = batches.reduce((acc, b) => Object.assign(acc, Object.fromEntries(Object.entries(extractUsage(b)).filter(([, v]) => v != null))), { input: null, output: null });
-      json(res, 200, {
-        id, object: "chat.completion", created, model,
-        choices: [{ index: 0, message: { role: "assistant", content: text, ...(thoughts && !THINK_TAGS ? { reasoning_content: thoughts } : {}) }, finish_reason: "stop" }],
-        usage: usageOf(usage),
-      });
-    },
-    onError: (status, e) => openAIError(res, status, e),
-  });
-  res.on("close", () => !res.writableEnded && job && job.cancel());
+  let currentJob = null;
+  const runNonStream = (activeWire, activeThinking, retried) => {
+    currentJob = dispatch(key, model, false, activeWire, activeThinking, {
+      onChunk() {},
+      onEnd() {},
+      onResponse(status, bodyText) {
+        dump("response", bodyText);
+        if (status >= 400 && !retried) {
+          const fb = getFallbackThinking(bodyText, activeThinking, model);
+          if (fb) {
+            log("retrying request with fallback thinking level", fb.levelName);
+            runNonStream(cloneWireWithThinking(activeWire, fb), fb, true);
+            return;
+          }
+        }
+        const sp = new ArraySplitter();
+        const batches = sp.feed(stripPrefix(bodyText));
+        const parts = batches.flatMap((b) => extractParts(b));
+        const answer = parts.filter((p) => !p.thought).map((p) => p.text).join("");
+        const thoughts = parts.filter((p) => p.thought).map((p) => p.text).join("");
+        const text = THINK_TAGS && thoughts ? `<think>${thoughts}</think>\n${answer}` : answer;
+        const usage = batches.reduce(
+          (acc, b) =>
+            Object.assign(
+              acc,
+              Object.fromEntries(Object.entries(extractUsage(b)).filter(([, v]) => v != null))
+            ),
+          { input: null, output: null }
+        );
+        json(res, status >= 400 ? status : 200, {
+          id,
+          object: "chat.completion",
+          created,
+          model: responseModel,
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: text,
+                ...(thoughts && !THINK_TAGS ? { reasoning_content: thoughts } : {}),
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: usageOf(usage),
+        });
+      },
+      onError(status, e) {
+        if (!retried) {
+          const fb = getFallbackThinking(e?.body || e?.message, activeThinking, model);
+          if (fb) {
+            log("retrying request with fallback thinking level", fb.levelName);
+            runNonStream(cloneWireWithThinking(activeWire, fb), fb, true);
+            return;
+          }
+        }
+        openAIError(res, status, e);
+      },
+    });
+  };
+
+  runNonStream(wire, thinking, false);
+  res.on("close", () => !res.writableEnded && currentJob && currentJob.cancel());
 }
 
 /** POST /raw  { model, stream, wire }  -> upstream body passed through untouched. */
@@ -330,9 +503,12 @@ async function handleRaw(req, res, key) {
   const start = () => {
     if (started) return;
     started = true;
-    res.writeHead(200, { "content-type": "application/json+protobuf; charset=UTF-8", "access-control-allow-origin": "*" });
+    res.writeHead(200, {
+      "content-type": "application/json+protobuf; charset=UTF-8",
+      "access-control-allow-origin": "*",
+    });
   };
-  const job = dispatch(key, model, stream, body.wire, {
+  const job = dispatch(key, model, stream, body.wire, body.wire._thinking || null, {
     onChunk(t) {
       start();
       res.write(t);
@@ -342,7 +518,10 @@ async function handleRaw(req, res, key) {
       res.end();
     },
     onResponse(status, text) {
-      res.writeHead(status, { "content-type": "application/json+protobuf; charset=UTF-8", "access-control-allow-origin": "*" });
+      res.writeHead(status, {
+        "content-type": "application/json+protobuf; charset=UTF-8",
+        "access-control-allow-origin": "*",
+      });
       res.end(text);
     },
     onError(status, e) {
@@ -358,7 +537,11 @@ function serveStatic(req, res, pathname) {
   const file = path.join(PUBLIC_DIR, "userscripts", path.basename(rel));
   fs.readFile(file, (err, data) => {
     if (err) return json(res, 404, { error: { message: "not found" } });
-    res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store", "access-control-allow-origin": "*" });
+    res.writeHead(200, {
+      "content-type": "text/javascript; charset=utf-8",
+      "cache-control": "no-store",
+      "access-control-allow-origin": "*",
+    });
     res.end(data);
   });
 }
@@ -386,7 +569,18 @@ const server = http.createServer(async (req, res) => {
       const now = Math.floor(Date.now() / 1000);
       return json(res, 200, {
         object: "list",
-        data: MODELS.map((id) => ({ id, object: "model", created: now, owned_by: "google" })),
+        data: MODELS.map((id) => {
+          const parsed = parseModelName(id);
+          const levels = parsed.thinkingLevel ? [parsed.thinkingLevel] : supportedThinkingLevels(parsed.model);
+          return {
+            id,
+            object: "model",
+            created: now,
+            owned_by: "google",
+            // Non-standard but useful: lets clients discover the suffix levels accepted by this model.
+            ...(levels.length ? { thinking_levels: levels.map((lvl) => lvl.toUpperCase()) } : {}),
+          };
+        }),
       });
     }
     if (req.method === "GET" && url.pathname === "/status") {
@@ -410,5 +604,9 @@ server.on("upgrade", (req, socket, head) => {
 
 server.listen(PORT, HOST, () => {
   log(`relay listening on http://${HOST}:${PORT}  (ws path ${WS_PATH})`);
-  log(ALLOWED_KEYS.length ? `${ALLOWED_KEYS.length} API key(s) configured` : "WARNING: API_KEYS empty — any key is accepted");
+  log(
+    ALLOWED_KEYS.length
+      ? `${ALLOWED_KEYS.length} API key(s) configured`
+      : "WARNING: API_KEYS empty — any key is accepted"
+  );
 });
