@@ -37,7 +37,7 @@ Mức hỗ trợ mặc định:
 
 | Model | Thinking level |
 | --- | --- |
-| `gemini-4-hydrogen`, `gemini-4-neon` | `minimal`, `low`, `medium`, `high`, `xhigh` |
+| `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-helium` | `minimal`, `low`, `medium`, `high`, `xhigh` |
 | `gemini-4-carbon` | `low`, `medium`, `high` |
 | `gemini-3.x`, `gemini-4-argon` | `minimal`, `low`, `medium`, `high` |
 | `gemma-*` | Không có level; level gửi lên được quy đổi thành `thinking_budget` (`minimal`=1, `low`=1024, `medium`=16000, `high`/`xhigh`=32000) |
