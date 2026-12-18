@@ -156,7 +156,7 @@ function normalizeModelKey(model) {
 // Fallback capability table mirroring GGGateway's built-in catalog.
 function fallbackThinkingLevels(model) {
   const lower = normalizeModelKey(model);
-  if (lower === "gemini-4-hydrogen" || lower === "gemini-4-neon") return [...CANONICAL_THINKING_LEVELS];
+  if (lower === "gemini-4-hydrogen" || lower === "gemini-4-neon" || lower === "gemini-helium") return [...CANONICAL_THINKING_LEVELS];
   if (lower === "gemini-4-carbon") return ["low", "medium", "high"];
   if (lower.startsWith("gemini-3") || lower.startsWith("gemini-4")) return ["minimal", "low", "medium", "high"];
   return [];
